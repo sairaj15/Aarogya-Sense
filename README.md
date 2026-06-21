@@ -577,7 +577,7 @@ If you find this project helpful, please consider giving it a ⭐ on GitHub!
 
 **ArogyaSense** - *Bringing intelligent health monitoring to everyone*
 
-<sub>Last Updated: December 2025 | Status: 🟢 Active Development</sub>
+<sub>Last Updated: December 2025 | Status: 🔴 Closed</sub>
 
 ---
 
