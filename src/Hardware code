@@ -1,0 +1,296 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <DHT.h>
+#include "MAX30105.h" // Assuming this library works with MAX30102/105
+// #include "heartRate.h" // Placeholder for complex PPG processing
+#include <time.h>
+
+// ---------------- WIFI CONFIGURATION ----------------
+#define WIFI_SSID "YOUR_WIFI_SSID" // <-- UPDATE
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD" // <-- UPDATE
+
+// ---------------- FIREBASE RTDB CONFIGURATION ----------------
+const String FIREBASE_HOST = "health-app-00000-default-0000.firebaseio.com"; // <-- UPDATE
+const String FIREBASE_AUTH = ""; // Leave blank "" if DB rules allow public writes
+const String USER_UID = "YOUR_USER_UID"; // <-- UPDATE
+
+// ---------------- SENSORS & TIMING ----------------
+// Assuming DHT11 is on pin 4 (GPIO 4)
+#define DHT_PIN 4
+#define DHT_TYPE DHT11
+DHT dht(DHT_PIN, DHT_TYPE); 
+
+// MAX30105/MAX30102 (I2C)
+MAX30105 ppg;
+
+const int SAMPLE_MS = 50;   // Sample rate for PPG (20Hz)
+const int PERIODIC_MS = 10000; // Send data every 10 seconds
+unsigned long lastSample = 0;
+unsigned long lastSend = 0;
+
+long irValue = 0;
+float redValue = 0;
+
+// Placeholder variables for derived health metrics
+int heartRate = 0;
+float spo2 = 0.0;
+float temperature = 0.0;
+float humidity = 0.0;
+
+// ---------------- HELPER FUNCTIONS ----------------
+String buildUrl(const String &path) {
+  String url = "https://" + FIREBASE_HOST + path;
+  if (FIREBASE_AUTH.length() > 0) {
+    url += "?auth=" + FIREBASE_AUTH;
+  }
+  return url;
+}
+
+String jsonEscape(const String &s) {
+  String out;
+  for (size_t i = 0; i < s.length(); ++i) {
+    char c = s[i];
+    if (c == '"') out += "\\\"";
+    else out += c;
+  }
+  return out;
+}
+
+// Build JSON in correct format
+String buildSampleJson(unsigned long long timestamp_ms,
+                       int heartRate,
+                       float spo2,
+                       float respiratoryRate,
+                       float temperature,
+                       float humidity,
+                       float rmssd,
+                       const String &rmssdStatus,
+                       float sdnn,
+                       const String &sdnnStatus,
+                       const String &glucoseLevel,
+                       float stressScore,
+                       int stressStage,
+                       const String &stressStageText,
+                       bool fallDetected,
+                       int steps) {
+  String j = "{";
+
+  // REQUIRED FIELDS
+  j += "\"heartRate\":" + String(heartRate) + ",";
+  j += "\"spo2\":" + String(spo2, 1) + ",";
+  j += "\"stressScore\":" + String(stressScore, 1) + ",";
+  j += "\"fallDetected\":" + String(fallDetected ? "true" : "false") + ",";
+  j += "\"timestamp\":" + String((unsigned long long)timestamp_ms) + ",";
+
+  // OPTIONAL FIELDS
+  j += "\"temperature\":" + String(temperature, 2) + ",";
+  j += "\"humidity\":" + String(humidity, 2) + ",";
+  j += "\"respiratoryRate\":" + String(respiratoryRate, 2) + ",";
+  j += "\"rmssd\":" + String(rmssd, 2) + ",";
+  j += "\"rmssdStatus\":\"" + jsonEscape(rmssdStatus) + "\",";
+  j += "\"sdnn\":" + String(sdnn, 2) + ",";
+  j += "\"sdnnStatus\":\"" + jsonEscape(sdnnStatus) + "\",";
+  j += "\"glucoseLevel\":\"" + jsonEscape(glucoseLevel) + "\",";
+  j += "\"stressStage\":" + String(stressStage) + ",";
+  j += "\"stressStageText\":\"" + jsonEscape(stressStageText) + "\",";
+  j += "\"steps\":" + String(steps);
+
+  j += "}";
+  return j;
+}
+
+// ---------------- SENSOR READING FUNCTIONS ----------------
+
+void readPPGSensor() {
+  // Read raw IR and Red values
+  irValue = ppg.getIR();
+  redValue = ppg.getRed();
+
+  // Basic check for finger detection
+  if (irValue > 50000 && redValue > 50000) {
+    // NOTE: Accurate HR and SpO2 calculation requires complex filtering 
+    // and algorithm implementation, often handled by dedicated libraries 
+    // (like "heartRate.h" in the original sketch).
+    // For this demonstration, assume a simplified or external algorithm 
+    // processes a batch of samples to update heartRate and spo2.
+
+    // Placeholder: Simulate a simplified update based on a hypothetical algorithm
+    // In a real project, this would be a function call to the PPG processing library.
+    // Example: processPPGSample(redValue, irValue);
+    
+    // For now, we only update the reading flag, and the periodic loop uses 
+    // the last calculated (or placeholder) value.
+    // If the library calculates HR/SpO2 in real-time, update the global variables here.
+
+  } else {
+    // Finger not detected
+    heartRate = 0;
+    spo2 = 0.0;
+  }
+}
+
+void readDHTSensor() {
+  humidity = dht.readHumidity();
+  temperature = dht.readTemperature();
+
+  if (isnan(humidity) || isnan(temperature)) {
+    Serial.println("[DHT] Failed to read from DHT sensor!");
+    temperature = 0.0; // Set to 0 or last known good value
+    humidity = 0.0;
+  }
+}
+
+// ---------------- SETUP ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(50);
+  Serial.println("Starting ArogyaSense ESP32 IoT Module...");
+
+  dht.begin();
+  
+  // Initialize MAX30105
+  if (!ppg.begin()) {
+    Serial.println("[MAX30105] Sensor not found. Check wiring.");
+  } else {
+    ppg.setup(); // Configure settings for HR/SpO2
+    Serial.println("[MAX30105] Sensor initialized.");
+  }
+
+  // Connect to WiFi
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting to WiFi");
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 60) {
+    Serial.print(".");
+    delay(500);
+    tries++;
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi connected: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("WiFi connection failed.");
+  }
+
+  // Configure NTP time for accurate timestamps
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  
+  lastSample = lastSend = millis();
+}
+
+// ---------------- LOOP ----------------
+void loop() {
+  unsigned long now = millis();
+
+  // 1. CONTINUOUS PPG SAMPLING
+  if (now - lastSample >= SAMPLE_MS) {
+    lastSample = now;
+    readPPGSensor();
+    
+    // NOTE: In a professional setup, the PPG algorithm would run 
+    // on these samples to generate HR and SpO2.
+    // We update the global placeholder variables (heartRate, spo2) here 
+    // to simulate the continuous tracking.
+    
+    // Placeholder values for demonstration (REPLACE WITH REAL ALGORITHM OUTPUT)
+    if (heartRate == 0) { // If finger not detected, assume static values for this demo
+      heartRate = 75;
+      spo2 = 98.0;
+    }
+  }
+
+  // 2. PERIODIC DATA SEND
+  if (now - lastSend >= PERIODIC_MS) {
+    lastSend = now;
+
+    // Read DHT (Temperature/Humidity)
+    readDHTSensor(); 
+
+    // ---------------- DERIVED VITAL CALCULATIONS ----------------
+    // Calculate Respiratory Rate (Simple placeholder correlation)
+    float respiratoryRate = (heartRate > 0) ? (12.0 + (float)(heartRate - 60) / 10.0) : 0.0;
+
+    // Estimate HRV metrics (RMSSD/SDNN) - Needs long-term RR-interval data (not simple PPG)
+    // Placeholder values and text mapping from original sketch
+    float rmssd = 45.0; 
+    String rmssdStatus = (rmssd < 30.0) ? "Stressed, tense" : ((rmssd < 60.0) ? "Normal" : "Relaxed, calm");
+
+    float sdnn = 55.0;
+    String sdnnStatus = (sdnn < 30.0) ? "Stress" : ((sdnn < 60.0) ? "Normal" : "Good");
+
+    // GLUCOSE: Analog Read from GPIO 34 as a placeholder for a non-invasive optical sensor
+    // **ACCURACY WARNING: This method is NOT clinically reliable for glucose.**
+    int rawG = analogRead(34); // Analog pin for placeholder sensor
+    String glucose =
+      (rawG < 800) ? "Low" :
+      ((rawG <= 2800) ? "Moderate" : "High");
+    
+    // Other placeholders
+    float stressScore = 50.0;
+    int stressStage = 2;
+    String stressStageText = "Moderate";
+    bool fallDetected = false; // Requires an Accelerometer/Gyroscope (not implemented here)
+    int steps = 5000; // Requires an Accelerometer/Gyroscope (not implemented here)
+
+
+    // Timestamp in milliseconds (using NTP if available)
+    unsigned long long ts = (unsigned long long) time(nullptr) * 1000ULL;
+    if (ts < 1600000000000ULL) {
+      // Fallback if NTP time is not yet synchronized
+      ts = (unsigned long long) millis() + 1700000000000ULL;
+    }
+
+    // Build JSON Payload
+    String payload = buildSampleJson(ts,
+                                     heartRate,
+                                     spo2,
+                                     respiratoryRate,
+                                     temperature,
+                                     humidity,
+                                     rmssd,
+                                     rmssdStatus,
+                                     sdnn,
+                                     sdnnStatus,
+                                     glucose,
+                                     stressScore,
+                                     stressStage,
+                                     stressStageText,
+                                     fallDetected,
+                                     steps);
+
+    Serial.println("\nSENDING SAMPLE:");
+    Serial.println(payload);
+
+    // ---------------- FIREBASE POST ----------------
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFiClientSecure client;
+      client.setInsecure(); // Required if not using a verified root certificate
+
+      HTTPClient http;
+
+      String path = "/health_data/" + USER_UID + ".json";
+      String url = buildUrl(path);
+
+      Serial.println("[FB] POST -> " + url);
+
+      http.begin(client, url);
+      http.addHeader("Content-Type", "application/json");
+
+      int code = http.POST(payload);
+      String resp = (http.getSize() > 0) ? http.getString() : "";
+
+      Serial.printf("[FB] POST code=%d\n", code);
+      if (resp.length()) Serial.println("[FB] RESP: " + resp);
+
+      http.end();
+
+      if (code == 200 || code == 201) Serial.println("[FB] Sample stored successfully!");
+      else if (code == 401) Serial.println("[FB] ERROR: Unauthorized. Fix RTDB rules or set FIREBASE_AUTH.");
+      else if (code == 404) Serial.println("[FB] ERROR: 404 Not Found - check FIREBASE_HOST and path.");
+      else Serial.println("[FB] Unexpected error.");
+    } else {
+      Serial.println("[FB] WiFi Disconnected. Skipping data send.");
+    }
+  }
+}
